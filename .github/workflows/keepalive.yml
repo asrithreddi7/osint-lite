@@ -1,0 +1,24 @@
+name: keepalive
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Space, restart if dead
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          URL="https://asrithreddi-sintkit.hf.space/"
+          code=$(curl -s -o /dev/null -w "%{http_code}" -m 30 "$URL" || echo 000)
+          echo "space returned: $code"
+          if [ "$code" != "200" ]; then
+            echo "Space down — restarting..."
+            curl -s -X POST -H "Authorization: Bearer $HF_TOKEN" \
+              "https://huggingface.co/api/spaces/asrithreddi/sintkit/restart" | head -c 300
+            echo
+          fi

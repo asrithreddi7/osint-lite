@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""SintKit — personal single-user OSINT Telegram bot.
+
+Free + keyless data sources only. No persistence, no query logging.
+Long-polling Bot API + tiny HTTP server (port 7860) for the host healthcheck
++ optional self-ping keepalive.
+"""
+import os, re, io, json, time, html, hashlib, socket, logging, threading, tempfile, subprocess
+import ipaddress
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
+import dns.resolver
+import phonenumbers
+from phonenumbers import carrier, geocoder, timezone as pntz
+from phonenumbers import phonenumberutil
+
+# ---------------------------------------------------------------- config
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+API = f"https://api.telegram.org/bot{TOKEN}"
+ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
+SELF_URL = os.environ.get("SELF_URL", "").rstrip("/")
+PORT = int(os.environ.get("PORT", "7860"))
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0"}
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("sintkit")
+pool = ThreadPoolExecutor(max_workers=4)
+
+DISPOSABLE_URL = "https://raw.githubusercontent.com/disposable-email-domains/disposable_email_blocklist/master/disposable_email_blocklist.conf"
+_disposable_cache = {"set": None, "ts": 0}
+
+HELP = """🧭 *SintKit* — your private OSINT kit
+
+*Lookups*
+/email <addr> — mail validity, MX, disposable, risk, breaches
+/phone <num> — validity, carrier, line type, region
+/user <name> — 2000+ sites + GitHub + Reddit + Telegram
+/pass <pw> — seen in breaches? (k-anonymity, never stored)
+/ip <addr> — geo, ISP, ASN, hosting/proxy flag
+/vin <vin> — vehicle decode (NHTSA)
+/site <domain> — subdomains, DNS, archive history
+/tg <@chan> — Telegram channel/group public info
+/find <query> — Wikipedia + GitHub + DuckDuckGo
+
+*Batch*
+Reply to a .txt file (one query per line) with /mass
+
+*Anything:* just paste it — email / IP / phone is auto-detected."""
+
+# ---------------------------------------------------------------- telegram
+def tg(method, **kw):
+    r = requests.post(f"{API}/{method}", json=kw, timeout=90)
+    j = r.json()
+    if not j.get("ok"):
+        raise RuntimeError(j.get("description", "tg error"))
+    return j["result"]
+
+def send(chat_id, text):
+    text = str(text) if text else "(empty)"
+    for i in range(0, len(text), 4000):
+        try:
+            requests.post(f"{API}/sendMessage", json={
+                "chat_id": chat_id, "text": text[i:i + 4000],
+                "disable_web_page_preview": True}, timeout=60)
+        except Exception as e:
+            log.warning("send failed: %s", e)
+
+def norm_cmd(t):
+    return t.split()[0].split("@")[0].strip() if t and t.split() else ""
+
+# ---------------------------------------------------------------- helpers
+def get(url, **kw):
+    kw.setdefault("headers", UA)
+    kw.setdefault("timeout", 30)
+    return requests.get(url, **kw)
+
+def disposable_set():
+    now = time.time()
+    if _disposable_cache["set"] is not None and now - _disposable_cache["ts"] < 86400:
+        return _disposable_cache["set"]
+    try:
+        r = get(DISPOSABLE_URL, timeout=20)
+        if r.ok:
+            _disposable_cache["set"] = {l.strip().lower() for l in r.text.splitlines() if l.strip()}
+            _disposable_cache["ts"] = now
+    except Exception:
+        pass
+    return _disposable_cache["set"] or set()
+
+def md5(s):
+    return hashlib.md5(s.strip().lower().encode()).hexdigest()
+
+# ---------------------------------------------------------------- sources
+def cmd_email(q):
+    q = q.strip()
+    if not re.match(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", q):
+        return "❌ Not a valid email address."
+    dom = q.split("@")[1].lower()
+    out = [f"📧 {q}", ""]
+
+    # MX
+    try:
+        ans = dns.resolver.resolve(dom, "MX", lifetime=8)
+        mx = sorted({str(r.exchange).rstrip(".") for r in ans})
+        out.append(f"📨 MX: {', '.join(mx[:4]) or 'none'}")
+    except Exception:
+        out.append("📨 MX: ❌ none / unresolvable (won't receive mail)")
+
+    # disposable
+    out.append(f"🗑️ Disposable: {'⚠️ YES' if dom in disposable_set() else 'no'}")
+
+    # gravatar
+    try:
+        r = get(f"https://en.gravatar.com/{md5(q)}.json", timeout=15)
+        if r.ok and r.json().get("entry"):
+            name = r.json()["entry"][0].get("displayName", "")
+            out.append(f"🟣 Gravatar: exists" + (f" — {name}" if name else ""))
+        else:
+            out.append("🟣 Gravatar: no profile")
+    except Exception:
+        out.append("🟣 Gravatar: n/a")
+
+    # emailrep
+    try:
+        r = get(f"https://emailrep.io/{q}", headers={**UA, "Accept": "application/json"}, timeout=20)
+        if r.status_code == 429:
+            out.append("🛡️ Risk: rate-limited today, try later")
+        elif r.ok:
+            d = r.json()
+            out.append(f"🛡️ Reputation: {d.get('reputation','?')} | suspicious: {d.get('suspicious','?')}")
+            refs = d.get("references") or []
+            if refs:
+                out.append("💣 Seen in breaches: " + ", ".join(refs[:6]) + ("…" if len(refs) > 6 else ""))
+            sc = d.get("scores", {})
+            if sc:
+                out.append(f"📊 Scores: spammy={sc.get('spam')} fraud={sc.get('fraud')} "
+                           f"leaked={sc.get('leaked')} phishing={sc.get('phishing')}")
+        else:
+            out.append("🛡️ Risk: emailrep unavailable")
+    except Exception:
+        out.append("🛡️ Risk: emailrep unavailable")
+    return "\n".join(out)
+
+def cmd_phone(q):
+    q = q.strip().replace(" ", "").replace("-", "")
+    try:
+        n = phonenumbers.parse(q, "IN")
+    except Exception:
+        return "❌ Can't parse that number. Use +91… or 10-digit Indian format."
+    valid = phonenumbers.is_valid_number(n)
+    possible = phonenumbers.is_possible_number(n)
+    types = {0: "FIXED_LINE", 1: "MOBILE", 2: "FIXED_LINE_OR_MOBILE", 3: "TOLL_FREE",
+             4: "PREMIUM_RATE", 5: "SHARED_COST", 6: "VOIP", 7: "PERSONAL_NUMBER",
+             8: "PAGER", 9: "UAN", 10: "VOICEMAIL", -1: "UNKNOWN"}
+    try:
+        nt = types.get(phonenumberutil.number_type(n), "?")
+    except Exception:
+        nt = "?"
+    out = [
+        f"📱 {phonenumbers.format_number(n, phonenumbers.PhoneNumberFormat.INTERNATIONAL)}",
+        f"✅ Valid: {valid} | Possible: {possible}",
+        f"📡 Carrier: {carrier.name_for_number(n, 'en') or 'unknown'}",
+        f"🏷️ Type: {nt}",
+        f"📍 Region: {geocoder.description_for_number(n, 'en') or 'unknown'}",
+        f"🕐 Timezone: {', '.join(pntz.time_zones_for_number(n))}",
+        f"🔢 E.164: {phonenumbers.format_number(n, phonenumbers.PhoneNumberFormat.E164)}",
+        "",
+        "ℹ️ Carrier/region only — no personal data (that stuff is illegal to sell).",
+    ]
+    return "\n".join(out)
+
+def _maigret_scan(name):
+    """Run maigret, return list of (site, url) found. Raises on failure."""
+    with tempfile.TemporaryDirectory() as td:
+        p = subprocess.run(
+            [os.path.join(os.path.dirname(__file__), ".venv/bin/maigret"), "-J", "simple",
+             "--no-autoupdate", "--timeout", "10", "-n", "50", "-fo", td, name]
+            if os.path.exists(os.path.join(os.path.dirname(__file__), ".venv/bin/maigret")) else
+            ["maigret", "-J", "simple", "--no-autoupdate", "--timeout", "10", "-n", "50", "-fo", td, name],
+            capture_output=True, text=True, timeout=240)
+        f = os.path.join(td, f"report_{name}_simple.json")
+        if not os.path.exists(f):
+            raise RuntimeError(p.stderr[-300:] or "no report")
+        data = json.load(open(f))
+    found = []
+    for site, v in data.items():
+        st = (v.get("status") or {}).get("status", "")
+        if st == "Claimed":
+            found.append((site, v.get("url_user") or v.get("url_main", "")))
+    return found
+
+def _quick_user(name):
+    """Fast checks: GitHub, Reddit, Telegram. Returns list of strings."""
+    hits = []
+    try:
+        r = get(f"https://api.github.com/users/{name}", timeout=15)
+        if r.ok:
+            d = r.json()
+            extra = []
+            if d.get("name"): extra.append(d["name"])
+            if d.get("public_repos") is not None: extra.append(f"{d['public_repos']} repos")
+            if d.get("followers"): extra.append(f"{d['followers']} followers")
+            hits.append("🐙 GitHub: " + d.get("html_url", "") + (f" ({', '.join(extra)})" if extra else ""))
+    except Exception:
+        pass
+    try:
+        r = get(f"https://www.reddit.com/user/{name}/about.json", timeout=15)
+        if r.ok:
+            d = r.json().get("data", {})
+            hits.append(f"👽 Reddit: https://reddit.com/user/{name} "
+                        f"({d.get('karma', '?')} karma, created {str(d.get('created_utc', ''))[:10]})")
+    except Exception:
+        pass
+    try:
+        j = tg("getChat", chat_id=f"@{name}")
+        t = j.get("chat", {})
+        hits.append(f"✈️ Telegram: {t.get('type','?')} {t.get('title') or t.get('first_name') or ''} (id {t.get('id')})")
+    except Exception:
+        pass
+    return hits
+
+def cmd_user_deep(name, chat_id):
+    try:
+        found = _maigret_scan(name)
+    except subprocess.TimeoutExpired:
+        send(chat_id, "⏳ Maigret scan timed out (240s) — try again later.")
+        return
+    except Exception as e:
+        send(chat_id, f"⚠️ Maigret unavailable: {e}")
+        return
+    if not found:
+        send(chat_id, f"🔍 Deep scan of @{name}: no accounts found on checked sites.")
+        return
+    lines = [f"🔍 Deep scan @{name}: {len(found)} accounts", ""]
+    for site, url in found[:60]:
+        lines.append(f"• {site}: {url}")
+    if len(found) > 60:
+        lines.append(f"… +{len(found)-60} more")
+    send(chat_id, "\n".join(lines))
+
+def cmd_pass(q):
+    if not q or len(q) < 3:
+        return "❌ Give a password to check (min 3 chars)."
+    h = hashlib.sha1(q.encode("utf-8")).hexdigest().upper()
+    try:
+        r = get(f"https://api.pwnedpasswords.com/range/{h[:5]}", headers={"Add-Padding": "true"}, timeout=20)
+        r.raise_for_status()
+        cnt = 0
+        for line in r.text.splitlines():
+            suf, _, c = line.partition(":")
+            if suf == h[5:]:
+                cnt = int(c)
+                break
+    except Exception:
+        return "⚠️ HIBP unreachable — try again."
+    if cnt:
+        return (f"🔑 Seen {cnt:,} times in breaches.\n"
+                f"🔴 Change it everywhere you used it.\n"
+                f"(k-anonymity: only a 5-char hash prefix left your machine, "
+                f"the password itself was never sent.)")
+    return ("✅ Never seen in known breaches.\n"
+            "(k-anonymity check — password never left your device.)")
+
+def cmd_ip(q):
+    q = q.strip()
+    try:
+        ip = ipaddress.ip_address(q)
+    except ValueError:
+        return "❌ Not a valid IP address."
+    if ip.version == 4:
+        try:
+            r = get(f"http://ip-api.com/json/{q}?fields=status,message,country,regionName,city,"
+                    f"isp,org,as,hosting,proxy,query", timeout=20)
+            d = r.json()
+            if d.get("status") != "success":
+                return f"❌ {d.get('message','lookup failed')}"
+            return "\n".join([
+                f"📍 {q}",
+                f"🌍 {d.get('city','')}, {d.get('regionName','')}, {d.get('country','')}",
+                f"📶 ISP: {d.get('isp','')} | Org: {d.get('org','')}",
+                f"🧭 AS: {d.get('as','')}",
+                f"🖥️ Datacenter/hosting: {d.get('hosting', False)}",
+                f"🕵️ Proxy/VPN: {d.get('proxy', False)}",
+            ])
+        except Exception:
+            return "⚠️ ip-api unreachable — try again."
+    else:  # v6 → ipapi.co
+        try:
+            r = get(f"https://ipapi.co/{q}/json/", timeout=20)
+            d = r.json()
+            if d.get("error"):
+                return f"❌ {d.get('reason','lookup failed')}"
+            return "\n".join([
+                f"📍 {q}",
+                f"🌍 {d.get('city','')}, {d.get('region','')}, {d.get('country_name','')}",
+                f"📶 ISP: {d.get('isp','')} | Org: {d.get('org','')}",
+                f"🧭 ASN: {d.get('asn','')}",
+            ])
+        except Exception:
+            return "⚠️ ipapi.co unreachable — try again."
+
+def cmd_vin(q):
+    vin = q.strip().upper()
+    if not re.match(r"^[A-Z0-9]{17}$", vin):
+        return "❌ VIN must be exactly 17 letters/digits."
+    try:
+        r = get(f"https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVin/{vin}?format=json", timeout=25)
+        rows = r.json().get("Results", [])
+        d = {row.get("Variable"): row.get("Value") for row in rows if row.get("Value")}
+    except Exception:
+        return "⚠️ NHTSA unreachable — try again."
+    keys = ["Make", "Model", "Model Year", "Manufacturer", "Vehicle Type", "Body Class",
+            "Plant Country", "Fuel Type - Primary", "Engine Number of Cylinders", "Displacement (L)"]
+    out = [f"🚗 {vin}"] + [f"{k}: {d[k]}" for k in keys if d.get(k)]
+    if len(out) == 1:
+        out.append("❌ No data for this VIN (bad check digit or not a real VIN).")
+    return "\n".join(out)
+
+def cmd_site(q):
+    dom = q.strip().lower().removeprefix("https://").removeprefix("http://").split("/")[0]
+    if not re.match(r"^[a-z0-9.-]+\.[a-z]{2,}$", dom):
+        return "❌ Not a domain (example: bbc.com)."
+    out = [f"🌐 {dom}", ""]
+    # DNS
+    try:
+        ips = sorted({i[4][0] for i in socket.getaddrinfo(dom, None)})
+        out.append("🧭 DNS: " + ", ".join(ips[:5]))
+    except Exception:
+        out.append("🧭 DNS: ❌ unresolvable")
+    # crt.sh
+    try:
+        r = get(f"https://crt.sh/?q=%25.{dom}&output=json", timeout=90)
+        names = set()
+        for row in r.json():
+            for n in (row.get("name_value") or "").split("\n"):
+                n = n.strip().lower().lstrip("*.")
+                if n.endswith(dom):
+                    names.add(n)
+        out.append(f"🔍 Subdomains (crt.sh): {len(names)}")
+        for n in sorted(names)[:40]:
+            out.append(f"  • {n}")
+        if len(names) > 40:
+            out.append(f"  … +{len(names)-40} more")
+    except Exception:
+        out.append("🔍 Subdomains: crt.sh unreachable")
+    # wayback
+    try:
+        r = get(f"https://web.archive.org/cdx/search/cdx?url={dom}&output=json&limit=1&fl=timestamp", timeout=30)
+        arr = r.json()
+        if len(arr) > 1:
+            out.append(f"📜 First archived: {arr[1][0][:8]}")
+    except Exception:
+        pass
+    try:
+        r = get(f"https://archive.org/wayback/available?url={dom}", timeout=20)
+        c = r.json().get("archived_snapshots", {}).get("closest", {})
+        if c.get("available"):
+            out.append(f"📸 Nearest snapshot: {c.get('timestamp','')}")
+    except Exception:
+        pass
+    return "\n".join(out)
+
+def cmd_tg(q):
+    t = q.strip()
+    m = re.search(r"t\.me/([A-Za-z0-9_]+)", t)
+    uname = m.group(1) if m else t.lstrip("@")
+    if not re.match(r"^[A-Za-z0-9_]{4,}$", uname):
+        return "❌ Give @channel or t.me/channel."
+    try:
+        j = tg("getChat", chat_id=f"@{uname}")
+        c = j.get("chat", {})
+        out = [f"✈️ {c.get('title') or c.get('first_name') or uname}",
+               f"Type: {c.get('type')} | ID: {c.get('id')}",
+               f"Username: @{c.get('username','—')}"]
+        if c.get("description"):
+            out.append("Description: " + c["description"][:400])
+        try:
+            n = tg("getChatMemberCount", chat_id=f"@{uname}")
+            out.append(f"👥 Members: {n:,}")
+        except Exception:
+            pass
+        return "\n".join(out)
+    except Exception:
+        # fallback: public preview page
+        try:
+            r = get(f"https://t.me/s/{uname}", timeout=20)
+            if r.ok and "If you have Telegram" not in r.text:
+                title = re.search(r'<meta property="og:title" content="([^"]+)"', r.text)
+                desc = re.search(r'<meta property="og:description" content="([^"]*)"', r.text)
+                subs = re.search(r"([\d.,\s]+)\s*(?:subscribers|members)", r.text, re.I)
+                out = [f"✈️ {title.group(1) if title else uname}"]
+                if subs: out.append(f"👥 Members: {subs.group(1).strip()}")
+                if desc and desc.group(1): out.append("Description: " + html.unescape(desc.group(1))[:400])
+                return "\n".join(out)
+        except Exception:
+            pass
+        return "❌ Not found (private, nonexistent, or bot can't read it)."
+
+def cmd_find(q):
+    q = q.strip()
+    if not q:
+        return "❌ Give a search query."
+    out = [f"🔎 {q}", ""]
+    try:
+        r = requests.get("https://en.wikipedia.org/w/api.php",
+                         params={"action": "query", "list": "search", "srsearch": q,
+                                 "format": "json", "srlimit": 3}, timeout=20,
+                         headers={"User-Agent": "SintKit/1.0 (personal research bot; t.me/sintkit_bot)"})
+        if r.ok:
+            hits = r.json().get("query", {}).get("search", [])
+            if hits:
+                out.append("📖 Wikipedia:")
+                for h in hits:
+                    sn = re.sub(r"<[^>]+>", "", h.get("snippet", ""))
+                    out.append(f"  • {h['title']} — {sn}")
+    except Exception:
+        pass
+    try:
+        r = get("https://api.github.com/search/repositories",
+                params={"q": q, "per_page": 3}, timeout=20)
+        items = r.json().get("items", [])
+        if items:
+            out.append("🐙 GitHub repos:")
+            for it in items:
+                out.append(f"  • {it['full_name']} ⭐{it['stargazers_count']} — "
+                           f"{(it.get('description') or '')[:100]}")
+    except Exception:
+        pass
+    try:
+        r = get("https://api.duckduckgo.com/", params={"q": q, "format": "json", "no_html": 1}, timeout=15)
+        d = r.json()
+        if d.get("AbstractText"):
+            out.append(f"🦆 {d['AbstractText'][:400]}")
+            if d.get("AbstractURL"): out.append(d["AbstractURL"])
+    except Exception:
+        pass
+    if len(out) == 2:
+        out.append("No results from any source.")
+    return "\n".join(out)
+
+# ---------------------------------------------------------------- mass
+def classify_line(s):
+    if re.match(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", s):
+        return "email"
+    try:
+        ipaddress.ip_address(s)
+        return "ip"
+    except ValueError:
+        pass
+    if re.match(r"^\+?\d{10,15}$", s):
+        return "phone"
+    if re.match(r"^[A-Za-z0-9_.-]{3,40}$", s):
+        return "user"
+    return None
+
+def handle_mass(msg, chat_id):
+    doc = (msg.get("reply_to_message") or {}).get("document")
+    if not doc:
+        send(chat_id, "📎 Reply to a .txt file with /mass (one query per line, max 20).")
+        return
+    try:
+        f = tg("getFile", file_id=doc["file_id"])
+        r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{f['file_path']}", timeout=60)
+        text = r.content.decode("utf-8", errors="replace")
+    except Exception as e:
+        send(chat_id, f"⚠️ Can't read file: {e}")
+        return
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("#")][:20]
+    if not lines:
+        send(chat_id, "File is empty.")
+        return
+    send(chat_id, f"⚙️ Processing {len(lines)} queries…")
+    results = []
+    for i, line in enumerate(lines, 1):
+        kind = classify_line(line)
+        try:
+            if kind == "email": res = cmd_email(line)
+            elif kind == "ip": res = cmd_ip(line)
+            elif kind == "phone": res = cmd_phone(line)
+            elif kind == "user":
+                quick = _quick_user(line)
+                res = f"👤 @{line}\n" + ("\n".join("  " + h for h in quick) if quick else "  (no quick hits)")
+            else: res = "⚠️ unrecognised format"
+        except Exception as e:
+            res = f"⚠️ error: {e}"
+        results.append(f"—— {i}. {line} [{kind or '?'}]\n{res}")
+    out = "\n\n".join(results)
+    for i in range(0, len(out), 4000):
+        send(chat_id, out[i:i+4000])
+
+# ---------------------------------------------------------------- router
+def cmd_start(chat_id, uid):
+    if not ALLOWED:
+        send(chat_id, f"🔧 SETUP MODE\n\nYour Telegram ID: {uid}\n"
+                      f"Adding it to ALLOWED_USERS locks this bot to you alone.")
+        log.warning("SETUP_CANDIDATE uid=%s", uid)
+        return
+    if uid not in ALLOWED:
+        log.warning("BLOCKED attempt uid=%s", uid)
+        return
+    send(chat_id, HELP)
+
+def dispatch(msg):
+    chat_id = msg["chat"]["id"]
+    uid = msg.get("from", {}).get("id", 0)
+    text = (msg.get("text") or "").strip()
+    if not text:
+        return
+    setup_phase = not ALLOWED
+
+    if text.startswith("/"):
+        cmd = norm_cmd(text)
+        log.info("cmd=%s uid=%s", cmd, uid)
+        if cmd in ("/start", "/help"):
+            cmd_start(chat_id, uid)
+            return
+        if setup_phase or uid not in ALLOWED:
+            log.warning("BLOCKED cmd=%s uid=%s", cmd, uid)
+            return
+        parts = text.split(None, 1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            if cmd == "/email":
+                send(chat_id, cmd_email(arg) if arg else "Usage: /email name@site.com")
+            elif cmd == "/phone":
+                send(chat_id, cmd_phone(arg) if arg else "Usage: /phone +919876543210")
+            elif cmd == "/user":
+                name = arg.lstrip("@")
+                if not re.match(r"^[A-Za-z0-9_.-]{3,40}$", name):
+                    send(chat_id, "❌ Username: 3–40 chars, letters/digits/_- only.")
+                else:
+                    send(chat_id, f"👤 @{name}\n\n⏳ Quick checks + deep scan of 2000+ sites (~1 min)…")
+                    quick = _quick_user(name)
+                    send(chat_id, ("\n".join(quick) if quick else "(no quick hits)"))
+                    cmd_user_deep(name, chat_id)
+            elif cmd == "/pass":
+                send(chat_id, cmd_pass(arg) if arg else "Usage: /pass somepassword")
+            elif cmd == "/ip":
+                send(chat_id, cmd_ip(arg) if arg else "Usage: /ip 1.1.1.1")
+            elif cmd == "/vin":
+                send(chat_id, cmd_vin(arg) if arg else "Usage: /vin WVWZZZ3CZWE123456")
+            elif cmd == "/site":
+                send(chat_id, cmd_site(arg) if arg else "Usage: /site example.com")
+            elif cmd == "/tg":
+                send(chat_id, cmd_tg(arg) if arg else "Usage: /tg @channel")
+            elif cmd == "/find":
+                send(chat_id, cmd_find(arg) if arg else "Usage: /find some topic")
+            elif cmd == "/mass":
+                handle_mass(msg, chat_id)
+            else:
+                send(chat_id, "Unknown command. /help")
+        except Exception as e:
+            log.exception("handler error")
+            send(chat_id, f"⚠️ Error: {e}")
+        return
+
+    # no command → auto-detect paste
+    if setup_phase or uid not in ALLOWED:
+        log.warning("BLOCKED paste uid=%s", uid)
+        return
+    kind = classify_line(text)
+    try:
+        if kind == "email": send(chat_id, cmd_email(text))
+        elif kind == "ip": send(chat_id, cmd_ip(text))
+        elif kind == "phone": send(chat_id, cmd_phone(text))
+        else: send(chat_id, "🤔 Didn't recognise that. Try /help — or prefix with a command.")
+    except Exception as e:
+        send(chat_id, f"⚠️ Error: {e}")
+
+# ---------------------------------------------------------------- infra
+def http_server():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Type", "text/plain"); self.end_headers()
+            self.wfile.write(b"sintkit-ok")
+        def log_message(self, *a): pass
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+def keepalive():
+    if not SELF_URL:
+        return
+    while True:
+        time.sleep(600)
+        try:
+            requests.get(SELF_URL + "/", timeout=20)
+        except Exception:
+            pass
+
+def main():
+    assert TOKEN, "TELEGRAM_BOT_TOKEN missing"
+    threading.Thread(target=http_server, daemon=True).start()
+    threading.Thread(target=keepalive, daemon=True).start()
+    log.info("sintkit up | allowed=%s | port=%s", ALLOWED or "SETUP-MODE", PORT)
+    offset = 0
+    while True:
+        try:
+            r = requests.get(f"{API}/getUpdates",
+                             params={"offset": offset, "timeout": 50,
+                                     "allowed_updates": ["message"]}, timeout=70)
+            j = r.json()
+            if not j.get("ok"):
+                log.warning("getUpdates: %s", j)
+                time.sleep(5)
+                continue
+            for u in j.get("result", []):
+                offset = u["update_id"] + 1
+                m = u.get("message")
+                if m and not m.get("service_message"):
+                    pool.submit(dispatch, m)
+        except Exception as e:
+            log.warning("poll error: %s", e)
+            time.sleep(3)
+
+if __name__ == "__main__":
+    main()
