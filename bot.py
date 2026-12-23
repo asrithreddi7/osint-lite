@@ -21,6 +21,8 @@ API = f"https://api.telegram.org/bot{TOKEN}"
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
 SELF_URL = os.environ.get("SELF_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "7860"))
+OFFSET_FILE = os.environ.get("OFFSET_FILE", "")   # persist poll offset across runs
+RUN_SECS = int(os.environ.get("RUN_SECS", "0"))   # >0: exit after N seconds (cron mode)
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -592,9 +594,20 @@ def main():
     assert TOKEN, "TELEGRAM_BOT_TOKEN missing"
     threading.Thread(target=http_server, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
-    log.info("sintkit up | allowed=%s | port=%s", ALLOWED or "SETUP-MODE", PORT)
     offset = 0
+    if OFFSET_FILE:
+        try:
+            offset = int(open(OFFSET_FILE).read().strip() or 0)
+        except Exception:
+            offset = 0
+    log.info("sintkit up | allowed=%s | port=%s | offset=%s | run_secs=%s",
+             ALLOWED or "SETUP-MODE", PORT, offset, RUN_SECS or "∞")
+    start = time.time()
     while True:
+        if RUN_SECS and time.time() - start > RUN_SECS:
+            log.info("run limit reached, draining jobs, exiting cleanly")
+            pool.shutdown(wait=True)
+            return
         try:
             r = requests.get(f"{API}/getUpdates",
                              params={"offset": offset, "timeout": 50,
@@ -606,6 +619,11 @@ def main():
                 continue
             for u in j.get("result", []):
                 offset = u["update_id"] + 1
+                if OFFSET_FILE:
+                    try:
+                        open(OFFSET_FILE, "w").write(str(offset))
+                    except Exception:
+                        pass
                 m = u.get("message")
                 if m and not m.get("service_message"):
                     pool.submit(dispatch, m)
