@@ -5,7 +5,7 @@ Free + keyless data sources only. No persistence, no query logging.
 Long-polling Bot API + tiny HTTP server (port 7860) for the host healthcheck
 + optional self-ping keepalive.
 """
-import os, re, io, json, time, html, hashlib, socket, logging, threading, tempfile, subprocess
+import os, re, io, json, time, html, hashlib, socket, logging, threading, tempfile, subprocess, queue
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -23,6 +23,13 @@ SELF_URL = os.environ.get("SELF_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "7860"))
 OFFSET_FILE = os.environ.get("OFFSET_FILE", "")   # persist poll offset across runs
 RUN_SECS = int(os.environ.get("RUN_SECS", "0"))   # >0: exit after N seconds (cron mode)
+
+# AI (Pollinations — free, keyless, ~1 reply/45s per network, auto-retried)
+AI_URL = "https://text.pollinations.ai/openai"
+AI_MODEL = os.environ.get("AI_MODEL", "openai")
+AI_TOKEN = ""   # keyless — kept only so env overrides can't break us
+VALID_CMDS = ("/email", "/phone", "/user", "/pass", "/ip", "/vin", "/site", "/tg", "/find")
+HISTORY = {}   # uid -> last 8 messages (RAM only, per slice)
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -44,6 +51,12 @@ HELP = """🧭 *SintKit* — your private OSINT kit
 /site <domain> — subdomains, DNS, archive history
 /tg <@chan> — Telegram channel/group public info
 /find <query> — Wikipedia + GitHub + DuckDuckGo
+
+*AI*
+/ai <question> — talk to the assistant, it can queue lookups for you
+/do <notes> — paste messy notes, I split them into lookups & run them
+/jobs — background queue status
+/stop — clear the queue
 
 *Batch*
 Reply to a .txt file (one query per line) with /mass
@@ -70,6 +83,38 @@ def send(chat_id, text):
 
 def norm_cmd(t):
     return t.split()[0].split("@")[0].strip() if t and t.split() else ""
+
+def exec_cmd(cmd, arg, chat_id, msg):
+    """Run one OSINT command. Returns result str (or None if it already replied itself)."""
+    if cmd == "/email":
+        return cmd_email(arg) if arg else "Usage: /email name@site.com"
+    if cmd == "/phone":
+        return cmd_phone(arg) if arg else "Usage: /phone +919876543210"
+    if cmd == "/user":
+        name = arg.lstrip("@")
+        if not re.match(r"^[A-Za-z0-9_.-]{3,40}$", name):
+            return "❌ Username: 3–40 chars, letters/digits/_- only."
+        send(chat_id, f"👤 @{name}\n\n⏳ Quick checks + deep scan of 2000+ sites (~1 min)…")
+        quick = _quick_user(name)
+        send(chat_id, ("\n".join(quick) if quick else "(no quick hits)"))
+        cmd_user_deep(name, chat_id)
+        return None
+    if cmd == "/pass":
+        return cmd_pass(arg) if arg else "Usage: /pass somepassword"
+    if cmd == "/ip":
+        return cmd_ip(arg) if arg else "Usage: /ip 1.1.1.1"
+    if cmd == "/vin":
+        return cmd_vin(arg) if arg else "Usage: /vin WVWZZZ3CZWE123456"
+    if cmd == "/site":
+        return cmd_site(arg) if arg else "Usage: /site example.com"
+    if cmd == "/tg":
+        return cmd_tg(arg) if arg else "Usage: /tg @channel"
+    if cmd == "/find":
+        return cmd_find(arg) if arg else "Usage: /find some topic"
+    if cmd == "/mass":
+        handle_mass(msg, chat_id)
+        return None
+    return "Unknown command. /help"
 
 # ---------------------------------------------------------------- helpers
 def get(url, **kw):
@@ -491,6 +536,177 @@ def handle_mass(msg, chat_id):
     for i in range(0, len(out), 4000):
         send(chat_id, out[i:i+4000])
 
+# ---------------------------------------------------------------- ai + jobs
+SYS_PARSE = """You convert a user's messy note into OSINT lookup tasks.
+Valid commands: /email <addr>, /phone <num>, /user <name>, /pass <pw>, /ip <addr>,
+/vin <vin>, /site <domain>, /tg <@chan>, /find <query>.
+Extract every distinct lookup you can find. Max 15 tasks.
+Reply with ONLY JSON, no prose: {"tasks":[{"cmd":"/email","arg":"a@b.com"}]}
+If nothing lookup-able: {"tasks":[]}"""
+
+SYS_CHAT = """You are SintKit, a private OSINT assistant inside a Telegram bot.
+Be concise (max 120 words), practical, no markdown headers.
+If the user is asking you to DO lookups (not just explain), also include a JSON block at the end:
+{"tasks":[{"cmd":"/ip","arg":"1.1.1.1"}]}
+using only these commands: /email /phone /user /pass /ip /vin /site /tg /find.
+If no lookups needed, omit the JSON block entirely."""
+
+def ai_call(messages, max_tokens=700):
+    """Call Pollinations (keyless). Auto-waits out the 45s free cooldown."""
+    if not AI_TOKEN and not AI_URL:
+        raise RuntimeError("AI not configured")
+    payload = {"model": AI_MODEL, "messages": messages,
+               "max_tokens": max_tokens, "temperature": 0.2}
+    last = None
+    for attempt in range(3):
+        try:
+            r = requests.post(AI_URL, headers={"Content-Type": "application/json"},
+                              json=payload, timeout=90)
+        except Exception as e:
+            last = e
+            time.sleep(5)
+            continue
+        if r.status_code == 402:   # FREE_LIMIT — wait out the 45s window
+            wait = 46
+            m = re.search(r"Retry after (\d+)s", r.text)
+            if m:
+                wait = int(m.group(1)) + 2
+            log.info("ai free-limit, waiting %ss (attempt %s)", wait, attempt + 1)
+            time.sleep(wait)
+            last = RuntimeError("AI free limit")
+            continue
+        if r.status_code == 429:
+            time.sleep(20)
+            last = RuntimeError("AI rate-limited")
+            continue
+        if r.status_code != 200:
+            last = RuntimeError(f"AI HTTP {r.status_code}: {r.text[:150]}")
+            time.sleep(5)
+            continue
+        try:
+            return r.json()["choices"][0]["message"]["content"]
+        except Exception as e:
+            last = e
+            time.sleep(5)
+    raise RuntimeError(str(last) if last else "AI unavailable")
+
+def extract_tasks(text):
+    """Pull the last {...} JSON block with a tasks array out of AI text."""
+    if not text:
+        return []
+    m = re.findall(r"\{[^{}]*\"tasks\"[^{}]*\}", text)
+    if not m:
+        # try deeper: tasks array with nested objects
+        m = re.findall(r"\{\"tasks\":\[.*?\]\}", text, re.S)
+    if not m:
+        return []
+    try:
+        data = json.loads(m[-1])
+    except Exception:
+        return []
+    out = []
+    for t in (data.get("tasks") or [])[:15]:
+        if not isinstance(t, dict):
+            continue
+        cmd = str(t.get("cmd", "")).strip().lower()
+        arg = str(t.get("arg", "")).strip()[:200]
+        if cmd.startswith("/") and cmd.split("@")[0] in VALID_CMDS and arg:
+            out.append((cmd.split("@")[0], arg))
+    return out
+
+# job queue: (chat_id, cmd, arg), processed by one worker thread
+JOBS = queue.Queue()
+QSTATE = {"running": None, "done": 0, "failed": 0, "enqueued": 0}
+
+def job_worker():
+    while True:
+        item = JOBS.get()
+        if item is None:
+            JOBS.task_done()
+            continue
+        chat_id, cmd, arg = item
+        QSTATE["running"] = f"{cmd} {arg}"
+        try:
+            res = exec_cmd(cmd, arg, chat_id, None)
+            if res:
+                send(chat_id, f"✅ {cmd} {arg}\n\n{res}")
+            QSTATE["done"] += 1
+        except Exception as e:
+            log.exception("job failed")
+            QSTATE["failed"] += 1
+            send(chat_id, f"❌ {cmd} {arg} — {e}")
+        finally:
+            QSTATE["running"] = None
+            JOBS.task_done()
+
+def enqueue_tasks(chat_id, tasks):
+    for cmd, arg in tasks:
+        QSTATE["enqueued"] += 1
+        JOBS.put((chat_id, cmd, arg))
+    return len(tasks)
+
+def cmd_ai(arg, chat_id, uid):
+    if not arg:
+        send(chat_id, "Usage: /ai your question — e.g. /ai what is a VPN exit node")
+        return
+    hist = HISTORY.get(uid, [])[-6:]
+    msgs = [{"role": "system", "content": SYS_CHAT}] + hist + [{"role": "user", "content": arg}]
+    send(chat_id, "⏳ thinking… (free AI, can take up to a minute)")
+    try:
+        reply = ai_call(msgs)
+    except Exception as e:
+        send(chat_id, f"⚠️ AI unavailable: {e}")
+        return
+    tasks = extract_tasks(reply)
+    plain = re.sub(r"\{.*?\}", "", reply, flags=re.S).strip() or reply.strip()
+    if tasks:
+        n = enqueue_tasks(chat_id, tasks)
+        plain += f"\n\n⚙️ Queued {n} lookup(s) — results come one by one. /jobs to watch."
+    HISTORY[uid] = (hist + [{"role": "user", "content": arg},
+                            {"role": "assistant", "content": plain}])[-8:]
+    send(chat_id, plain[:4000])
+
+def cmd_do(arg, chat_id):
+    if not arg:
+        send(chat_id, "Usage: /do <paste your notes> — I'll split it into lookups and run them in background.")
+        return
+    send(chat_id, "⏳ splitting your notes into jobs… (free AI, can take up to a minute)")
+    try:
+        reply = ai_call([{"role": "user", "content": SYS_PARSE},
+                         {"role": "user", "content": arg}], max_tokens=900)
+    except Exception as e:
+        send(chat_id, f"⚠️ AI unavailable: {e}")
+        return
+    tasks = extract_tasks(reply)
+    if not tasks:
+        send(chat_id, "🤔 Couldn't find any lookups in that. Try /help for commands.")
+        return
+    n = enqueue_tasks(chat_id, tasks)
+    listed = "\n".join(f"  {i}. {c} {a}" for i, (c, a) in enumerate(tasks, 1))
+    send(chat_id, f"📋 Queued {n} job(s):\n{listed}\n\nRunning in background — results arrive one by one.")
+
+def cmd_jobs(chat_id):
+    waiting = JOBS.qsize()
+    lines = [f"📊 Queue: {waiting} waiting | {QSTATE['done']} done | {QSTATE['failed']} failed"]
+    if QSTATE["running"]:
+        lines.append(f"▶️ Running: {QSTATE['running']}")
+    elif waiting:
+        lines.append("⏳ starting next…")
+    else:
+        lines.append("idle")
+    send(chat_id, "\n".join(lines))
+
+def cmd_stop(chat_id):
+    cleared = 0
+    try:
+        while True:
+            JOBS.get_nowait()
+            JOBS.task_done()
+            cleared += 1
+    except queue.Empty:
+        pass
+    send(chat_id, f"🛑 Cleared {cleared} waiting job(s). Current one (if any) finishes.")
+
 # ---------------------------------------------------------------- router
 def cmd_start(chat_id, uid):
     if not ALLOWED:
@@ -523,35 +739,18 @@ def dispatch(msg):
         parts = text.split(None, 1)
         arg = parts[1].strip() if len(parts) > 1 else ""
         try:
-            if cmd == "/email":
-                send(chat_id, cmd_email(arg) if arg else "Usage: /email name@site.com")
-            elif cmd == "/phone":
-                send(chat_id, cmd_phone(arg) if arg else "Usage: /phone +919876543210")
-            elif cmd == "/user":
-                name = arg.lstrip("@")
-                if not re.match(r"^[A-Za-z0-9_.-]{3,40}$", name):
-                    send(chat_id, "❌ Username: 3–40 chars, letters/digits/_- only.")
-                else:
-                    send(chat_id, f"👤 @{name}\n\n⏳ Quick checks + deep scan of 2000+ sites (~1 min)…")
-                    quick = _quick_user(name)
-                    send(chat_id, ("\n".join(quick) if quick else "(no quick hits)"))
-                    cmd_user_deep(name, chat_id)
-            elif cmd == "/pass":
-                send(chat_id, cmd_pass(arg) if arg else "Usage: /pass somepassword")
-            elif cmd == "/ip":
-                send(chat_id, cmd_ip(arg) if arg else "Usage: /ip 1.1.1.1")
-            elif cmd == "/vin":
-                send(chat_id, cmd_vin(arg) if arg else "Usage: /vin WVWZZZ3CZWE123456")
-            elif cmd == "/site":
-                send(chat_id, cmd_site(arg) if arg else "Usage: /site example.com")
-            elif cmd == "/tg":
-                send(chat_id, cmd_tg(arg) if arg else "Usage: /tg @channel")
-            elif cmd == "/find":
-                send(chat_id, cmd_find(arg) if arg else "Usage: /find some topic")
-            elif cmd == "/mass":
-                handle_mass(msg, chat_id)
+            if cmd == "/ai":
+                cmd_ai(arg, chat_id, uid)
+            elif cmd == "/do":
+                cmd_do(arg, chat_id)
+            elif cmd == "/jobs":
+                cmd_jobs(chat_id)
+            elif cmd == "/stop":
+                cmd_stop(chat_id)
             else:
-                send(chat_id, "Unknown command. /help")
+                res = exec_cmd(cmd, arg, chat_id, msg)
+                if res:
+                    send(chat_id, res)
         except Exception as e:
             log.exception("handler error")
             send(chat_id, f"⚠️ Error: {e}")
@@ -594,6 +793,7 @@ def main():
     assert TOKEN, "TELEGRAM_BOT_TOKEN missing"
     threading.Thread(target=http_server, daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
+    threading.Thread(target=job_worker, daemon=True).start()
     offset = 0
     if OFFSET_FILE:
         try:
